@@ -255,12 +255,15 @@ Names with neither `BARTON` nor `AUSTIN` (mostly `SALAMANDER (UNKNOWN LENGTH)`) 
 Barton Springs salamanders appear under four measures: a total by size, a breakdown by substrate, adults, and photograph counts. These describe the same animals, so they must not be added together.
 
 ```{r}
-bss_all <- sal_clean |> filter(species == "Barton Springs")
-all_measures <- sum(bss_all$RESULT, na.rm = TRUE)
-total_only <- sum(bss_all$RESULT[bss_all$measure == "total by size"], na.rm = TRUE)
+bss_sums <- sal_clean |>
+  filter(species == "Barton Springs") |>
+  summarise(
+    all_measures = sum(RESULT, na.rm = TRUE),
+    total_only   = sum(RESULT[measure == "total by size"], na.rm = TRUE)
+  )
 ```
 
-Adding every measure gives **`r format(all_measures, big.mark = ",")`** salamanders. Using only `total by size` gives **`r format(total_only, big.mark = ",")`**, a factor of `r round(all_measures / total_only, 1)`. We keep `total by size` because it is the only measure present in every year (1995–2026).
+Adding every measure gives **`r format(bss_sums$all_measures, big.mark = ",")`** salamanders. Using only `total by size` gives **`r format(bss_sums$total_only, big.mark = ",")`**, a factor of `r round(bss_sums$all_measures / bss_sums$total_only, 1)`. We keep `total by size` because it is the only measure present in every year (1995–2026).
 
 ### Transformations
 
