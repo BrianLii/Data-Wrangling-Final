@@ -452,16 +452,13 @@ library(reticulate)
 # reticulate sets up a Python with these packages for us (the first run downloads them).
 # This must run before any python chunk: if Python has already started, restart R first.
 py_require(c(
-  "pandas>=3.0",         # pd.col() in assign
-  "numpy"
+  "pandas>=3.0"          # pd.col() in assign
 ), python_version = ">=3.11")
 ```
 
 ```{python}
 import sys
 import pandas as pd
-import numpy as np
-from io import StringIO
 
 print("Course setup OK (Python): Python", sys.version.split()[0], "pandas", pd.__version__)
 ```
@@ -469,23 +466,9 @@ print("Course setup OK (Python): Python", sys.version.split()[0], "pandas", pd._
 Read the three datasets:
 
 ```{python}
-import pandas as pd
-
-# Read salamander data
 sal = pd.read_csv('data/salamander/salamander.csv')
-```
-
-```{python}
-
-# Read weather data
 nws = pd.read_csv('data/weathergov/austin_daily.csv')
-
-# Read USGS data
-usgs = pd.read_csv(
-    'data/usgs/usgs_08155500_temp.tsv',
-    sep='\t',
-    comment='#'
-)
+usgs = pd.read_csv('data/usgs/usgs_08155500_temp.tsv', sep='\t', comment='#')
 ```
 
 `pd.read_csv()` does what `CREATE TABLE ... AS SELECT * FROM read_csv_auto(...)` does in the SQL version. The USGS file is tab-separated, so `sep='\t'` plays the role of `delim = '\t'`, and `comment='#'` skips the metadata lines that start with `#`.
@@ -493,68 +476,33 @@ usgs = pd.read_csv(
 Salamanders: keep count rows and label each `PARAMETER` by species and measure, like the SQL `sal_clean` table.
 
 ```{python}
-import pandas as pd
+p = pd.col('PARAMETER')
 
 sal_clean = (
     sal
     .query("PARAM_TYPE == 'Salamanders' and UNIT == 'Count'")
-    .filter(items=['SITE_NAME', 'PARAMETER', 'RESULT',
-                   'SAMPLE_DATE'])
     .assign(
-        survey_date=pd.col('SAMPLE_DATE').astype('datetime64[ns]'),
-
-        species=pd.col('PARAMETER').case_when([
-            (
-                pd.col('PARAMETER').str.contains('BARTON', na=False),
-                'Barton Springs'
-            ),
-            (
-                pd.col('PARAMETER').str.contains('AUSTIN', na=False)
-                & ~pd.col('PARAMETER').str.contains('BARTON', na=False),
-                'Austin blind'
-            ),
-            (
-                ~pd.col('PARAMETER').str.contains('BARTON|AUSTIN', na=False),
-                'Unknown'
-            )
+        survey_date=pd.col('SAMPLE_DATE').astype('datetime64[ns]').dt.normalize(),
+        species=p.case_when([
+            (p.str.contains('BARTON'), 'Barton Springs'),
+            (p.str.contains('AUSTIN'), 'Austin blind'),
+            (p.notna(), 'Unknown'),
         ]),
-
-        measure=pd.col('PARAMETER').case_when([
-            (
-                pd.col('PARAMETER').str.contains('TOTAL', na=False),
-                'total by size'
-            ),
-            (
-                pd.col('PARAMETER').str.contains(' IN | ON ', na=False)
-                & ~pd.col('PARAMETER').str.contains('TOTAL', na=False),
-                'by substrate'
-            ),
-            (
-                pd.col('PARAMETER').str.contains('PHOTOGRAPHED', na=False)
-                & ~pd.col('PARAMETER').str.contains(
-                    'TOTAL| IN | ON ', na=False
-                ),
-                'photographed'
-            ),
-            (
-                ~pd.col('PARAMETER').str.contains(
-                    'TOTAL| IN | ON |PHOTOGRAPHED', na=False
-                ),
-                'other'
-            )
-        ])
+        measure=p.case_when([
+            (p.str.contains('TOTAL'), 'total by size'),
+            (p.str.contains(' IN | ON '), 'by substrate'),
+            (p.str.contains('PHOTOGRAPHED'), 'photographed'),
+            (p.notna(), 'other'),
+        ]),
     )
-    .drop(columns=['SAMPLE_DATE'])
 )
 
 sal_clean
 ```
 
 - `.query()` keeps rows where `PARAM_TYPE` is `Salamanders` and `UNIT` is `Count`.
-- `.filter(items=...)` keeps only the columns we need.
-- `.assign()` adds `survey_date` (from `SAMPLE_DATE`), `species` and `measure`.
-- `case_when()` with `str.contains()` matches keywords instead of whole names, so the different spellings of each name end up in the same group.
-- `.drop()` removes `SAMPLE_DATE` once `survey_date` exists.
+- `.assign()` adds `survey_date`, `species` and `measure`. `.dt.normalize()` drops the time of day, like `as_date()` in R, so that two readings on the same day count as one survey.
+- `case_when()` with `str.contains()` matches keywords instead of whole names, so the different spellings of each name end up in the same group. Like R's `case_when()`, the first rule that matches wins. The last rule, `p.notna()`, is always true here and plays the role of `TRUE ~` in R.
 
 The whole pipeline is wrapped in parentheses so the steps can be chained.
 
@@ -563,87 +511,46 @@ bss = (
     sal_clean
     .query("species == 'Barton Springs' and measure == 'total by size'")
     .groupby(['SITE_NAME', 'survey_date'], as_index=False)
-    .agg(
-        bss_total=('RESULT', lambda x: x.sum(min_count=1))
-    )
+    .agg(bss_total=('RESULT', 'sum'))
     .assign(
-        month_id=(
-            pd.col('survey_date').dt.year * 12
-            + pd.col('survey_date').dt.month
-        ),
-        prev_month_id=(
-            pd.col('survey_date').dt.year * 12
-            + pd.col('survey_date').dt.month - 1
-        )
+        month_id=pd.col('survey_date').dt.year * 12 + pd.col('survey_date').dt.month,
+        prev_month_id=pd.col('month_id') - 1,
     )
 )
 
 bss
 ```
 
-One row per survey: keep only `total by size`, because the other measures count the same animals again. `.groupby()` and `.agg()` sum the counts for each site and date, and `.assign()` adds `month_id` and `prev_month_id` from `.dt.year` and `.dt.month`.
+One row per survey: keep only `total by size`, because the other measures count the same animals again. `.groupby()` and `.agg()` sum the counts for each site and date, and `.assign()` adds `month_id` from `.dt.year` and `.dt.month`. `prev_month_id` can use `month_id` in the same `.assign()`, because the columns are added in order.
 
 ```{python}
-import pandas as pd
-import numpy as np
-
-
 rain_month = (
     nws
     .assign(
-        date=pd.to_datetime(nws['date'])
-    )
-    .assign(
-        rain_in=np.select(
-            [
-                nws['precip_in'].eq('T'),
-                nws['precip_in'].eq('M')
-            ],
-            [
-                0.005,
-                np.nan
-            ],
-            default=pd.to_numeric(
-                nws['precip_in'], errors='coerce'
-            )
-        )
-    )
-    .assign(
-        month_id=(
-            pd.col('date').dt.year * 12
-            + pd.col('date').dt.month
-        )
+        date=pd.col('date').astype('datetime64[ns]'),
+        rain_in=pd.col('precip_in').replace({'T': '0.005', 'M': None}).astype('float64'),
+        month_id=pd.col('date').dt.year * 12 + pd.col('date').dt.month,
     )
     .groupby('month_id', as_index=False)
-    .agg(
-        rain_in=('rain_in', lambda x: x.sum(min_count=1))
-    )
+    .agg(rain_in=('rain_in', 'sum'))
 )
 
 rain_month
 ```
 
-Rain: `np.select()` recodes `T` (trace) to 0.005 and `M` (missing) to `NaN` and turns the rest into numbers. The daily values are then summed by month; `sum(min_count=1)` leaves a month with no data as `NaN` instead of 0.
+Rain: `.replace()` recodes `T` (trace) to 0.005 and `M` (missing) to a missing value, and `.astype('float64')` turns the column into numbers. The daily values are then summed by month; like `sum(na.rm = TRUE)` in R, missing days are skipped.
 
 ```{python}
 temp_month = (
     usgs
     .query("agency_cd == 'USGS'")
     .assign(
-        datetime=pd.col('datetime').astype('datetime64[ns]'),
-        water_temp_c=pd.col('136049_00010_00003').astype('float64')
+        date=pd.col('datetime').astype('datetime64[ns]'),
+        water_temp_c=pd.col('136049_00010_00003').astype('float64'),
+        month_id=pd.col('date').dt.year * 12 + pd.col('date').dt.month,
     )
-    .assign(
-        month_id=(
-            pd.col('datetime').dt.year * 12
-            + pd.col('datetime').dt.month
-        )
-    )
-    .groupby('month_id')
-    .agg(
-        water_temp_c=('water_temp_c', 'mean')
-    )
-    .reset_index()
+    .groupby('month_id', as_index=False)
+    .agg(water_temp_c=('water_temp_c', 'mean'))
 )
 
 temp_month
@@ -654,47 +561,32 @@ Water temperature: `.query("agency_cd == 'USGS'")` drops the format row under th
 ```{python}
 final = (
     bss
+    .merge(rain_month, on='month_id', how='left')
     .merge(
-        rain_month[['month_id', 'rain_in']],
-        on='month_id',
-        how='left'
+        rain_month.rename(columns={'month_id': 'prev_month_id',
+                                   'rain_in': 'rain_prev_month'}),
+        on='prev_month_id', how='left',
     )
-    .merge(
-        rain_month.rename(
-            columns={
-                'month_id': 'prev_month_id',
-                'rain_in': 'rain_prev_month'
-            }
-        )[['prev_month_id', 'rain_prev_month']],
-        on='prev_month_id',
-        how='left'
-    )
-    .merge(
-        temp_month[['month_id', 'water_temp_c']],
-        on='month_id',
-        how='left'
-    )
-    [['SITE_NAME', 'survey_date', 'bss_total',
-      'rain_in', 'rain_prev_month', 'water_temp_c']]
+    .merge(temp_month, on='month_id', how='left')
 )
+
+assert len(final) == len(bss)   # left joins must not add or drop surveys
 
 final
 ```
 
-Joining: three left `.merge()`s attach this month's rain, last month's rain (by renaming `month_id` to `prev_month_id`) and this month's water temperature. The last step keeps only the columns used in the analysis.
+Joining: three left `.merge()`s attach this month's rain, last month's rain (by renaming `month_id` to `prev_month_id`) and this month's water temperature. `rain_month` and `temp_month` only have the key and one value column, so no column selection is needed. The `assert` checks that the joins did not add or drop surveys.
 
 ```{python}
-final_summary = pd.DataFrame({
+pd.DataFrame({
     'surveys_before_join': [len(bss)],
     'rows_after_join': [len(final)],
     'has_rain': [final['rain_in'].count()],
-    'has_temp': [final['water_temp_c'].count()]
+    'has_temp': [final['water_temp_c'].count()],
 })
-
-final_summary
 ```
 
-Check that the joins did not add or drop surveys, and how many surveys have rain and temperature values.
+How many surveys have rain and temperature values.
 
 ## AI Disclosure
 
