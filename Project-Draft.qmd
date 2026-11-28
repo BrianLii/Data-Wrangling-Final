@@ -73,7 +73,7 @@ library(gtExtras)
 We ask whether **recent rainfall** and **water temperature** are related to the number of Barton Springs salamanders observed in City of Austin surveys. We expect counts to rise after heavy rain. We join three datasets from three organizations:
 
 | \# | Dataset | Organization | Content | URL |
-|---------------|---------------|---------------|---------------|---------------|
+|----|----|----|----|----|
 | 1 | Barton Springs Salamanders DO and Flow | City of Austin | Salamander surveys and water quality, 1995–2026 | <https://data.austintexas.gov/Environment/Barton-Springs-Salamanders-DO-and-Flow/pyic-v8yf/about_data> |
 | 2 | Austin daily temperature and precipitation | NWS (weather.gov) | Daily weather, 2000–2026 | <https://www.weather.gov/wrh/climate?wfo=ewx&tab=cliplot&sid=AUSthr> |
 | 3 | Barton Springs daily water temperature (site 08155500) | USGS | Daily mean water temperature, 2003–2026 | <https://waterdata.usgs.gov/monitoring-location/USGS-08155500/> |
@@ -302,6 +302,8 @@ Overall, neither rain nor water temperature has a clear relationship with salama
 
 ## SQL
 
+Load the three files into an in-memory DuckDB database, one table each:
+
 ```{r}
 library(DBI)
 con <- dbConnect(duckdb::duckdb())
@@ -314,6 +316,8 @@ dbExecute(con, "CREATE TABLE usgs AS
   SELECT * FROM read_csv_auto('data/usgs/usgs_08155500_temp.tsv',
                               delim = '\t', comment = '#')")
 ```
+
+Salamanders: keep count rows and label each `PARAMETER` by species and measure.
 
 ```{sql}
 --| connection: con
@@ -331,6 +335,8 @@ FROM sal
 WHERE PARAM_TYPE = 'Salamanders' AND UNIT = 'Count'
 ```
 
+One row per survey: Barton Springs `total by size` only, with this month's and last month's `month_id`.
+
 ```{sql}
 --| connection: con
 CREATE TABLE bss AS
@@ -343,6 +349,8 @@ WHERE species = 'Barton Springs' AND measure = 'total by size'
 GROUP BY SITE_NAME, survey_date
 ```
 
+Daily rain to monthly rain. `T` (trace) counts as 0.005 inches and `M` (missing) as `NULL`, which `SUM` skips.
+
 ```{sql}
 --| connection: con
 CREATE TABLE rain_month AS
@@ -354,6 +362,8 @@ FROM nws
 GROUP BY month_id
 ```
 
+Daily water temperature to monthly mean.
+
 ```{sql}
 --| connection: con
 CREATE TABLE temp_month AS
@@ -363,6 +373,8 @@ FROM usgs
 WHERE agency_cd = 'USGS'          -- drops the format row
 GROUP BY month_id
 ```
+
+Attach this month's rain, last month's rain and this month's temperature to each survey. `rain_month` is joined twice, once on each key.
 
 ```{sql}
 --| connection: con
@@ -374,6 +386,8 @@ LEFT JOIN rain_month r0 ON r0.month_id = b.month_id
 LEFT JOIN rain_month r1 ON r1.month_id = b.prev_month_id
 LEFT JOIN temp_month t  ON t.month_id = b.month_id
 ```
+
+Check that the joins did not add or drop surveys, and count how many have rain and temperature data:
 
 ```{sql}
 --| connection: con
