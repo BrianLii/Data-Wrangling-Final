@@ -73,7 +73,7 @@ library(gtExtras)
 We ask whether **recent rainfall** and **water temperature** are related to the number of Barton Springs salamanders observed in City of Austin surveys. We expect counts to rise after heavy rain. We join three datasets from three organizations:
 
 | \# | Dataset | Organization | Content | URL |
-|----|----|----|----|----|
+|---------------|---------------|---------------|---------------|---------------|
 | 1 | Barton Springs Salamanders DO and Flow | City of Austin | Salamander surveys and water quality, 1995–2026 | <https://data.austintexas.gov/Environment/Barton-Springs-Salamanders-DO-and-Flow/pyic-v8yf/about_data> |
 | 2 | Austin daily temperature and precipitation | NWS (weather.gov) | Daily weather, 2000–2026 | <https://www.weather.gov/wrh/climate?wfo=ewx&tab=cliplot&sid=AUSthr> |
 | 3 | Barton Springs daily water temperature (site 08155500) | USGS | Daily mean water temperature, 2003–2026 | <https://waterdata.usgs.gov/monitoring-location/USGS-08155500/> |
@@ -438,7 +438,7 @@ The SQL version produces the same final table as the R version.
 
 ## Pandas
 
-#the below code loads the necessary packages
+Set up Python through reticulate. `py_require()` has to run before the first Python chunk.
 
 ```{r}
 # needs check_course_versions() from the Course setup (R) chunk
@@ -466,7 +466,7 @@ from io import StringIO
 print("Course setup OK (Python): Python", sys.version.split()[0], "pandas", pd.__version__)
 ```
 
-#above loads the necessary packages. Below is where project begins:
+Read the three datasets:
 
 ```{python}
 import pandas as pd
@@ -488,15 +488,9 @@ usgs = pd.read_csv(
 )
 ```
 
-#above loads the necessary CSV files into dataframes and names them accordingly.
+`pd.read_csv()` does what `CREATE TABLE ... AS SELECT * FROM read_csv_auto(...)` does in the SQL version. The USGS file is tab-separated, so `sep='\t'` plays the role of `delim = '\t'`, and `comment='#'` skips the metadata lines that start with `#`.
 
-USE OF GEN AI DISCLOSURE: I had originally separated the naming and importing into separate functions, but received a warning output in the console. I ran the code in ChatGPT asking where the error was and was told there’s no error, but the code can be streamlined with the above method “name = pd.read.csv()”.
-
-#“sal =” is the same as “CREATE TABLE sal AS” in SQL #“pd.read_csv()” is “SELECT \* FROM” in SQL Same for the other datasets #“sep’” is “delim = ’” - this tells pd that the columns are separated by tabs, not commas. “comment=‘#’” tells pd to ignore lines that begin with #.
-
-For this project, the above sections load all the necessary data so it is ready to be wrangled.
-
-#Now this SQL query needs to be turned into a chanied pandas pipeline:
+Salamanders: keep count rows and label each `PARAMETER` by species and measure, like the SQL `sal_clean` table.
 
 ```{python}
 import pandas as pd
@@ -556,23 +550,13 @@ sal_clean = (
 sal_clean
 ```
 
-#“sal_clean = ( sal” creates a ‘cleaned’ dataset based on the original sal dataframe.
+- `.query()` keeps rows where `PARAM_TYPE` is `Salamanders` and `UNIT` is `Count`.
+- `.filter(items=...)` keeps only the columns we need.
+- `.assign()` adds `survey_date` (from `SAMPLE_DATE`), `species` and `measure`.
+- `case_when()` with `str.contains()` matches keywords instead of whole names, so the different spellings of each name end up in the same group.
+- `.drop()` removes `SAMPLE_DATE` once `survey_date` exists.
 
-Breakdown:
-
-#1. “.query(”PARAM_TYPE == ‘Salamanders’ and UNIT == ‘Count’“)” excluding rows to that do not meet both conditions, excluding records that aren’t salamander measured as counts
-
-#2. “.filter(items=\[‘SITE_NAME’, ‘PARAMETER’, ‘RESULT’, ‘SAMPLE_DATE’\])” excluding columns we don’t want.
-
-#3. Chaining together using parenthesis
-
-#4. “.assign()” to create three new columns: survey_date, species, and measure
-
-#5. transforming data: convert “SAMPLE_DATE” to create “Survey_date” column
-
-#6. “.case_when()” to apply different conditions to the parameter column - Treating different cases differently
-
-#7. “.drop(columns=…)” to drop the original “SAMPLE_DATE” column after creating “survey_date”
+The whole pipeline is wrapped in parentheses so the steps can be chained.
 
 ```{python}
 bss = (
@@ -597,9 +581,7 @@ bss = (
 bss
 ```
 
-#1. “total by size” is kept (excluding rows) because there are duplicates in the data if we include the total on top o the individual counts.
-
-#2. “.assign(” is creating new columns USE OF GEN AI DISCLOSURE: I prompted ChatGPT to assist with matching this code to the SQL the group had previously written. I was unsure how to match the formatting and prevent errors I was receiving. I learned that the .assign() would be needed to create new columns while the operations .dt.year and .dt.month extract components from a date time (dt) variable.
+One row per survey: keep only `total by size`, because the other measures count the same animals again. `.groupby()` and `.agg()` sum the counts for each site and date, and `.assign()` adds `month_id` and `prev_month_id` from `.dt.year` and `.dt.month`.
 
 ```{python}
 import pandas as pd
@@ -641,7 +623,7 @@ rain_month = (
 rain_month
 ```
 
-#Treating different cases differently: Above cleans daily precipitation measurements, converts daily into monthly identifiers, groups observations by month, and summarizes rainfall values into monthly totals.
+Rain: `np.select()` recodes `T` (trace) to 0.005 and `M` (missing) to `NaN` and turns the rest into numbers. The daily values are then summed by month; `sum(min_count=1)` leaves a month with no data as `NaN` instead of 0.
 
 ```{python}
 temp_month = (
@@ -667,7 +649,7 @@ temp_month = (
 temp_month
 ```
 
-#NOTES - above section had to be changed. Used GEN AI use disclosure: #Above section needed to use AI
+Water temperature: `.query("agency_cd == 'USGS'")` drops the format row under the header, the temperature column is cast to `float64`, and `.agg()` takes the monthly mean.
 
 ```{python}
 final = (
@@ -699,7 +681,7 @@ final = (
 final
 ```
 
-#NOTES: above left joins monthly rainfall and water temperature data to the BSS survey data by matching month ID. #The column section creates a final df containing only the relevant survey, rainfall, and temperature variables.
+Joining: three left `.merge()`s attach this month's rain, last month's rain (by renaming `month_id` to `prev_month_id`) and this month's water temperature. The last step keeps only the columns used in the analysis.
 
 ```{python}
 final_summary = pd.DataFrame({
@@ -712,4 +694,11 @@ final_summary = pd.DataFrame({
 final_summary
 ```
 
-#Above creates a summary df comparing values before and after the joins.
+Check that the joins did not add or drop surveys, and how many surveys have rain and temperature values.
+
+## AI Disclosure
+
+### Pandas
+
+- **Reading the data:** I had originally separated the naming and importing into separate steps, but received a warning in the console. I asked ChatGPT where the error was and was told there was no error, but the code could be streamlined with `name = pd.read_csv()`.
+- **`bss`:** I prompted ChatGPT to help match this code to the SQL the group had previously written. I was unsure how to match the formatting and prevent the errors I was receiving. I learned that `.assign()` is needed to create new columns, and that `.dt.year` and `.dt.month` extract parts of a datetime variable.
