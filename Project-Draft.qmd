@@ -73,7 +73,7 @@ library(gtExtras)
 We ask whether **recent rainfall** and **water temperature** are related to the number of Barton Springs salamanders observed in City of Austin surveys. We expect counts to rise after heavy rain. We join three datasets from three organizations:
 
 | \# | Dataset | Organization | Content | URL |
-|----|----|----|----|----|
+|---------------|---------------|---------------|---------------|---------------|
 | 1 | Barton Springs Salamanders DO and Flow | City of Austin | Salamander surveys and water quality, 1995–2026 | <https://data.austintexas.gov/Environment/Barton-Springs-Salamanders-DO-and-Flow/pyic-v8yf/about_data> |
 | 2 | Austin daily temperature and precipitation | NWS (weather.gov) | Daily weather, 2000–2026 | <https://www.weather.gov/wrh/climate?wfo=ewx&tab=cliplot&sid=AUSthr> |
 | 3 | Barton Springs daily water temperature (site 08155500) | USGS | Daily mean water temperature, 2003–2026 | <https://waterdata.usgs.gov/monitoring-location/USGS-08155500/> |
@@ -620,13 +620,11 @@ How many surveys have rain and temperature values.
 
 Load each file with **Data → Get Data → From File → From Text/CSV**, then choose **Transform Data** to open it in Power Query:
 
-| Query      | File                                  | Delimiter | Steps Power Query adds                                       |
-|------------|---------------------------------------|-----------|--------------------------------------------------------------|
-| `sal_raw`  | `data/salamander/salamander.csv`      | Comma     | Promoted headers; Changed type (`SAMPLE_DATE` as date/time, `RESULT` as number) |
-| `nws_raw`  | `data/weathergov/austin_daily.csv`    | Comma     | Promoted headers; Changed type (`date` as date, `precip_in` as text) |
-| `usgs_raw` | `data/usgs/usgs_08155500_temp.tsv`    | Tab       | Changed type (all five columns as text)                      |
-
-Each file path is written as `ProjectRoot & "data/..."`. `ProjectRoot` is a text parameter (**Home → Manage Parameters**) that holds the project folder, so on another computer only that one value has to change.
+| Query | File | Delimiter | Steps Power Query adds |
+|---------------|---------------|---------------|--------------------------|
+| `sal_raw` | `salamander.csv` | Comma | Promoted headers; Changed type (`SAMPLE_DATE` as date/time, `RESULT` as number) |
+| `nws_raw` | `austin_daily.csv` | Comma | Promoted headers; Changed type (`date` as date, `precip_in` as text) |
+| `usgs_raw` | `usgs_08155500_temp.tsv` | Tab | Changed type (all five columns as text) |
 
 `precip_in` stays text because it contains `T` and `M`; it is converted in step 4.
 
@@ -638,7 +636,7 @@ Create a reference to `sal_raw` and name it `sal_clean`. Filter `PARAM_TYPE` to 
 
 **Add Column → Conditional Column** builds `Species`:
 
-```powerquery
+``` powerquery
 if Text.Contains([PARAMETER], "BARTON") then "Barton Springs"
 else if Text.Contains([PARAMETER], "AUSTIN") then "Austin Blind"
 else "Unknown"
@@ -646,7 +644,7 @@ else "Unknown"
 
 **Add Column → Custom Column** builds `Measure`:
 
-```powerquery
+``` powerquery
 if Text.Contains([PARAMETER], "TOTAL", Comparer.OrdinalIgnoreCase) then "total by size"
 else if Text.Contains([PARAMETER], " IN ", Comparer.OrdinalIgnoreCase)
      or Text.Contains([PARAMETER], " ON ", Comparer.OrdinalIgnoreCase) then "by substrate"
@@ -672,7 +670,7 @@ Filter `Species` to `Barton Springs` and `Measure` to `total by size`.
 
 ![Custom column dialog](Excel/images/03-bss-month-id.png)
 
-```powerquery
+``` powerquery
 Date.Year([Survey_Date]) * 12 + Date.Month([Survey_Date])
 ```
 
@@ -686,7 +684,7 @@ Create a reference to `nws_raw` and name it `rain_month`.
 
 **Recode and convert `precip_in`** with **Add Column → Custom Column**, named `precip_clean`:
 
-```powerquery
+``` powerquery
 if [precip_in] = "T" then 0.005
 else if [precip_in] = "M" then null
 else try Number.FromText([precip_in], "en-US") otherwise null
@@ -694,7 +692,7 @@ else try Number.FromText([precip_in], "en-US") otherwise null
 
 **Join key.** Add `month_id` with a custom column:
 
-```powerquery
+``` powerquery
 Date.Year([date]) * 12 + Date.Month([date])
 ```
 
@@ -752,16 +750,16 @@ A left outer join keeps every row of `bss`, so `final` still has 966 surveys. Su
 
 **Final table:**
 
-| Column            | Meaning                           |
-|-------------------|-----------------------------------|
-| `SITE_NAME`       | survey location                   |
-| `Survey_Date`     | survey date                       |
-| `bss_total`       | salamanders counted               |
-| `month_id`        | survey month key                  |
-| `prev_month_id`   | previous month key                |
-| `rain_in`         | rainfall this month               |
-| `rain_prev_month.1` | rainfall last month             |
-| `water_temp_c`    | mean water temperature this month |
+| Column              | Meaning                           |
+|---------------------|-----------------------------------|
+| `SITE_NAME`         | survey location                   |
+| `Survey_Date`       | survey date                       |
+| `bss_total`         | salamanders counted               |
+| `month_id`          | survey month key                  |
+| `prev_month_id`     | previous month key                |
+| `rain_in`           | rainfall this month               |
+| `rain_prev_month.1` | rainfall last month               |
+| `water_temp_c`      | mean water temperature this month |
 
 ![final](Excel/images/15-final.png)
 
@@ -781,11 +779,33 @@ Neither chart shows a clear pattern. High counts appear at every rain level, fro
 
 ## AI Disclosure
 
+### R
+
+- **Understanding the data:** We used Claude Code to explore what each table contains and how its columns are structured.
+- **Debugging:** Claude helped us find and fix errors in our original code.
+- **Learning:** We asked Claude to explain the code line by line so we understood what each step does, not just that it works.
+- **Refactoring:** We asked Claude whether some steps could be written more cleanly, and kept only the suggestions we could explain ourselves.
+
+### SQL
+
+- **Debugging:** We used Claude to debug our queries.
+- **Consistency:** We used Claude to check that the SQL queries follow the same logic as the R code, so both versions produce the same final table.
+
 ### Pandas
 
-- **Reading the data:** I had originally separated the naming and importing into separate steps, but received a warning in the console. I asked ChatGPT where the error was and was told there was no error, but the code could be streamlined with `name = pd.read_csv()`.
-- **`bss`:** I prompted ChatGPT to help match this code to the SQL the group had previously written. I was unsure how to match the formatting and prevent the errors I was receiving. I learned that `.assign()` is needed to create new columns, and that `.dt.year` and `.dt.month` extract parts of a datetime variable.
+- **Reading the data:** We had originally separated the naming and importing into separate steps, but got a warning in the console. We asked ChatGPT where the error was and were told there was no error, but the code could be streamlined with `name = pd.read_csv()`.
+- **`bss`:** We asked ChatGPT to help match this code to the SQL we had already written. We were unsure how to match the formatting and avoid the errors we were getting. We learned that `.assign()` is needed to create new columns, and that `.dt.year` and `.dt.month` extract parts of a datetime variable.
 
 ### Excel Power Query
 
+- **Loading the files:** We used ChatGPT to learn how to load our CSV and TSV files into Excel.
 - **`Measure` column:** We needed to know how to do `case_when()` in Power Query. ChatGPT suggested **Add Column → Custom Column** with an `if ... else if ... else` formula, which we used for `Measure`.
+
+### How We Use AI to Learn
+
+We treat AI as a tutor rather than a code generator. We usually write a first attempt ourselves, then ask AI to explain an error, walk through a line we do not understand, or suggest a cleaner version. We only keep code we can explain. We also used Claude to improve the clarity of this report and to cross-check that the R, SQL, Pandas and Excel sections describe the same steps.
+
+Our main takeaways:
+
+- **AI answers need checking against the data.** A suggestion can run without errors and still be wrong, so we compared row counts and totals across all four tools instead of trusting any one answer.
+- **Asking "why" teaches more than asking "how".** Having each line explained helped us see that the same idea (keyword matching, grouping, left joins on `month_id`) carries over from R to SQL, Pandas and Power Query.
