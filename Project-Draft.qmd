@@ -808,4 +808,4 @@ We treat AI as a tutor rather than a code generator. We usually write a first at
 Our main takeaways:
 
 - **AI answers need checking against the data.** A suggestion can run without errors and still be wrong, so we compared row counts and totals across all four tools instead of trusting any one answer.
-- **Asking "why" teaches more than asking "how".** Having each line explained helped us see that the same idea (keyword matching, grouping, left joins on `month_id`) carries over from R to SQL, Pandas and Power Query.
+- **Asking why.** Having each line explained helped us see that the same idea (keyword matching, grouping, joins) carries over from R to SQL, Pandas and Power Query.
