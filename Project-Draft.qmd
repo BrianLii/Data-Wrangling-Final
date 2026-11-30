@@ -73,7 +73,7 @@ library(gtExtras)
 We ask whether **recent rainfall** and **water temperature** are related to the number of Barton Springs salamanders observed in City of Austin surveys. We expect counts to rise after heavy rain. We join three datasets from three organizations:
 
 | \# | Dataset | Organization | Content | URL |
-|---------------|---------------|---------------|---------------|---------------|
+|----|----|----|----|----|
 | 1 | Barton Springs Salamanders DO and Flow | City of Austin | Salamander surveys and water quality, 1995–2026 | <https://data.austintexas.gov/Environment/Barton-Springs-Salamanders-DO-and-Flow/pyic-v8yf/about_data> |
 | 2 | Austin daily temperature and precipitation | NWS (weather.gov) | Daily weather, 2000–2026 | <https://www.weather.gov/wrh/climate?wfo=ewx&tab=cliplot&sid=AUSthr> |
 | 3 | Barton Springs daily water temperature (site 08155500) | USGS | Daily mean water temperature, 2003–2026 | <https://waterdata.usgs.gov/monitoring-location/USGS-08155500/> |
@@ -126,6 +126,8 @@ usgs |> head(3) |> gt()
 
 All three tables share a key, `month_id = year * 12 + month`. Last month is `month_id - 1`, so no date arithmetic is needed.
 
+The next four sections run this workflow in R, SQL, pandas and Excel Power Query. After them, the Challenges section explains the two hardest problems in the salamander data and how all four versions solve them.
+
 ## R
 
 ```{r}
@@ -133,25 +135,34 @@ All three tables share a key, `month_id = year * 12 + month`. Last month is `mon
 sal_clean <- sal |>
   filter(PARAM_TYPE == "Salamanders", UNIT == "Count") |>
   mutate(
+    # Match keywords, not whole names, so all 53 spellings find their group.
+    # case_when() uses the first rule that matches; TRUE catches the rest.
     species = case_when(
       str_detect(PARAMETER, "BARTON") ~ "Barton Springs",
       str_detect(PARAMETER, "AUSTIN") ~ "Austin blind",
       TRUE ~ "Unknown"
     ),
+    # The spaces around IN and ON matter: without them, size names such as
+    # "(1-2IN.)" and "> 1 INCH" would be mislabelled as "by substrate".
     measure = case_when(
       str_detect(PARAMETER, "TOTAL") ~ "total by size",
       str_detect(PARAMETER, " IN | ON ") ~ "by substrate",
       str_detect(PARAMETER, "PHOTOGRAPHED") ~ "photographed",
       TRUE ~ "other"
     ),
+    # SAMPLE_DATE is text like "10/21/2026 11:15:00 AM". Dropping the time
+    # makes two readings on the same day count as one survey.
     survey_date = as_date(mdy_hms(SAMPLE_DATE))
   )
 
 # One row per survey: Barton Springs salamanders, "total by size" only
 bss <- sal_clean |>
   filter(species == "Barton Springs", measure == "total by size") |>
+  # Each size class is its own row, so add them up to get one count per survey.
   group_by(SITE_NAME, survey_date) |>
   summarise(bss_total = sum(RESULT, na.rm = TRUE), .groups = "drop") |>
+  # Counting months from year 0 makes December -> January a step of 1,
+  # so last month is always month_id - 1, even across years.
   mutate(
     month_id = year(survey_date) * 12 + month(survey_date),
     prev_month_id = month_id - 1
@@ -161,6 +172,8 @@ bss <- sal_clean |>
 # Daily rain -> monthly rain
 rain_month <- nws |>
   mutate(
+    # T (trace) and M (missing) keep the column as text. Every branch of
+    # case_when() must return the same type, so recode as text, then convert.
     precip_in = case_when(
       precip_in == "T" ~ "0.005",
       precip_in == "M" ~ NA_character_,
@@ -170,11 +183,16 @@ rain_month <- nws |>
     month_id = year(date) * 12 + month(date)
   ) |>
   group_by(month_id) |>
+  # Without na.rm, one missing day would make the whole month NA.
   summarise(rain_in = sum(precip_in, na.rm = TRUE), .groups = "drop")
 
 # Daily water temperature -> monthly mean
 temp_month <- usgs |>
+  # The row under the header ("5s", "15s", ...) describes the format, not data.
+  # It is the only row whose agency_cd is not "USGS".
   filter(agency_cd == "USGS") |>
+  # That format row made every column text, so convert the temperature.
+  # Backticks are needed because the column name starts with a digit.
   transmute(
     date = ymd(datetime),
     water_temp_c = as.numeric(`136049_00010_00003`)
@@ -186,14 +204,18 @@ temp_month <- usgs |>
 # Attach this month's rain, last month's rain and this month's temperature
 final <- bss |>
   left_join(rain_month, by = "month_id") |>
+  # Join rain_month a second time for last month. Renaming its columns lets it
+  # match prev_month_id and keeps its rain_in from clashing with the first join.
   left_join(
     rain_month |> rename(prev_month_id = month_id, rain_prev_month = rain_in),
     by = "prev_month_id"
   ) |>
   left_join(temp_month, by = "month_id")
 
-# stopifnot(nrow(final) == nrow(bss))   # left joins must not add or drop surveys
+# Stop if the joins added or dropped any surveys
+stopifnot(nrow(final) == nrow(bss))
 
+# Show recent surveys: the earliest ones have no rain or temperature data yet.
 final |>
   filter(survey_date >= "2016-03-01") |>
   select(SITE_NAME, survey_date, bss_total, rain_in, rain_prev_month, water_temp_c) |>
@@ -201,73 +223,9 @@ final |>
   gt()
 ```
 
-### Challenge 1: one species, many spellings
-
-There are 53 salamander count parameters, with spellings such as `SLMNDR`, `SALMNDR`, `SALAMANDER` and `BSS`. The first 10 of them:
-
-```{r}
-sal |>
-  filter(PARAM_TYPE == "Salamanders", UNIT == "Count") |>
-  distinct(PARAMETER) |>
-  arrange(PARAMETER) |>
-  head(10) |>
-  gt()
-```
-
-Listing all 53 names by hand would be long and easy to get wrong. Instead, the `mutate()` step that builds `sal_clean` looks for a few keywords that every spelling of the same thing shares, and turns each name into two clean columns:
-
-- `species`: names containing `BARTON` become `Barton Springs`; names containing `AUSTIN` become `Austin blind`. This works whether the name says `SPRINGS` or `SPGS`, `SLMNDR` or `SALAMANDER`.
-- `measure`: names containing `TOTAL` become `total by size`; names containing `IN` or `ON` (in cobble, on exposed substrate, ...) become `by substrate`; names containing `PHOTOGRAPHED` become `photographed`; everything else becomes `other`.
-
-`case_when()` checks these rules from top to bottom and uses the first one that matches. Here is how some of the messy names come out:
-
-```{r}
-sal_clean |>
-  distinct(PARAMETER, species, measure) |>
-  filter(PARAMETER %in% c(
-    "BARTON SPRINGS SLMNDR  (TOTAL <1IN.)",
-    "BARTON SPRINGS SLMNDR (TOTAL 1-2IN.)",
-    "BARTON SPRINGS SLMNDR (<1IN.) IN COBBLE/BOULDER",
-    "BARTON SPRINGS SALAMANDER  (ADULT) ON EXPOSED SUBSTRATE",
-    "BARTON SPGS SALMNDR  (ADULT) > 1 INCH",
-    "NUMBER OF BARTON SPRINGS SALAMANDERS PHOTOGRAPHED",
-    "AUSTIN BLIND SLMNDR (1-2IN.)",
-    "SALAMANDER (UNKNOWN LENGTH)"
-  )) |>
-  arrange(species, measure) |>
-  gt()
-```
-
-After this step, all 53 names fall into a handful of groups:
-
-```{r}
-sal_clean |>
-  group_by(species, measure) |>
-  summarise(n_rows = n(), total = sum(RESULT, na.rm = TRUE), .groups = "drop") |>
-  gt() |>
-  fmt_number(columns = c(n_rows, total), decimals = 0)
-```
-
-Names with neither `BARTON` nor `AUSTIN` (mostly `SALAMANDER (UNKNOWN LENGTH)`) are labelled `Unknown`. We cannot tell which species they are, so they are dropped. They add up to about 856 animals, about 1% of the total.
-
-### Challenge 2: the same animals counted several times
-
-Barton Springs salamanders appear under four measures: a total by size, a breakdown by substrate, adults, and photograph counts. These describe the same animals, so they must not be added together.
-
-```{r}
-bss_sums <- sal_clean |>
-  filter(species == "Barton Springs") |>
-  summarise(
-    all_measures = sum(RESULT, na.rm = TRUE),
-    total_only   = sum(RESULT[measure == "total by size"], na.rm = TRUE)
-  )
-```
-
-Adding every measure gives **`r format(bss_sums$all_measures, big.mark = ",")`** salamanders. Using only `total by size` gives **`r format(bss_sums$total_only, big.mark = ",")`**, a factor of `r round(bss_sums$all_measures / bss_sums$total_only, 1)`. We keep `total by size` because it is the only measure present in every year (1995–2026).
-
 ### Transformations
 
-- **Salamanders:** kept only salamander count rows, turned `PARAMETER` into `species` and `measure` (Challenge 1), parsed `SAMPLE_DATE` from text into a date, kept only Barton Springs `total by size` (Challenge 2), and summed the size classes into one count per site and survey day (`bss`).
+- **Salamanders:** kept only salamander count rows, turned `PARAMETER` into `species` and `measure` (Challenge 1 below), parsed `SAMPLE_DATE` from text into a date, kept only Barton Springs `total by size` (Challenge 2 below), and summed the size classes into one count per site and survey day (`bss`).
 - **Rain:** recoded `T` to 0.005 inches and `M` to `NA`, converted `precip_in` to a number, and summed it by month (`rain_month`).
 - **Water temperature:** dropped the format row by keeping only `agency_cd == "USGS"`, converted the temperature column to a number, and averaged it by month (`temp_month`).
 - **Join key:** built `month_id = year * 12 + month` in all three tables; last month is simply `month_id - 1`.
@@ -399,30 +357,6 @@ SELECT (SELECT COUNT(*) FROM bss) AS surveys_before_join,
        COUNT(rain_in) AS has_rain,
        COUNT(water_temp_c) AS has_temp
 FROM final
-```
-
-### Challenge 1: one species, many spellings
-
-The SQL version solves the spelling problem the same way: `LIKE '%BARTON%'`, `LIKE '%TOTAL%'` and so on match keywords instead of whole names, so the different spellings do not matter. The resulting groups match the R table:
-
-```{sql}
---| connection: con
-SELECT species, measure, COUNT(*) AS n_rows, SUM(RESULT) AS total
-FROM sal_clean
-GROUP BY ALL
-ORDER BY ALL
-```
-
-### Challenge 2: the same animals counted several times
-
-Adding every Barton Springs measure overcounts; keeping only `total by size` does not:
-
-```{sql}
---| connection: con
-SELECT SUM(RESULT) AS all_measures,
-       SUM(RESULT) FILTER (WHERE measure = 'total by size') AS total_by_size
-FROM sal_clean
-WHERE species = 'Barton Springs'
 ```
 
 ### Transformations
@@ -621,7 +555,7 @@ How many surveys have rain and temperature values.
 Load each file with **Data → Get Data → From File → From Text/CSV**, then choose **Transform Data** to open it in Power Query:
 
 | Query | File | Delimiter | Steps Power Query adds |
-|---------------|---------------|---------------|--------------------------|
+|----|----|----|----|
 | `sal_raw` | `salamander.csv` | Comma | Promoted headers; Changed type (`SAMPLE_DATE` as date/time, `RESULT` as number) |
 | `nws_raw` | `austin_daily.csv` | Comma | Promoted headers; Changed type (`date` as date, `precip_in` as text) |
 | `usgs_raw` | `usgs_08155500_temp.tsv` | Tab | Changed type (all five columns as text) |
@@ -776,6 +710,94 @@ A second scatter plot has `bss_total` on the x axis and `water_temp_c` on the y 
 ![Salamander count and water temperature](Excel/images/17-chart-temp.png)
 
 Neither chart shows a clear pattern. High counts appear at every rain level, from under 1 inch to about 8 inches, and the wettest months do not have the highest counts. Water temperature stays between about 21 and 22 °C for most surveys, so the high counts fall in that range simply because most surveys do.
+
+## Challenges
+
+The two hardest problems were in the salamander data, and all four versions solve them the same way. The tables below come from the R version.
+
+### Challenge 1: one species, many spellings
+
+There are 53 salamander count parameters, with spellings such as `SLMNDR`, `SALMNDR`, `SALAMANDER` and `BSS`. The first 10 of them:
+
+```{r}
+sal |>
+  filter(PARAM_TYPE == "Salamanders", UNIT == "Count") |>
+  distinct(PARAMETER) |>
+  arrange(PARAMETER) |>
+  head(10) |>
+  gt()
+```
+
+Listing all 53 names by hand would be long and easy to get wrong. Instead, the step that builds `sal_clean` looks for a few keywords that every spelling of the same thing shares, and turns each name into two clean columns:
+
+- `species`: names containing `BARTON` become `Barton Springs`; names containing `AUSTIN` become `Austin blind`. This works whether the name says `SPRINGS` or `SPGS`, `SLMNDR` or `SALAMANDER`.
+- `measure`: names containing `TOTAL` become `total by size`; names containing `IN` or `ON` (in cobble, on exposed substrate, ...) become `by substrate`; names containing `PHOTOGRAPHED` become `photographed`; everything else becomes `other`.
+
+All four versions use the same keywords: `str_detect()` in R, `LIKE '%BARTON%'` in SQL, `str.contains()` in pandas and `Text.Contains()` in Power Query. Each checks the rules from top to bottom and uses the first one that matches. Here is how some of the messy names come out:
+
+```{r}
+sal_clean |>
+  distinct(PARAMETER, species, measure) |>
+  filter(PARAMETER %in% c(
+    "BARTON SPRINGS SLMNDR  (TOTAL <1IN.)",
+    "BARTON SPRINGS SLMNDR (TOTAL 1-2IN.)",
+    "BARTON SPRINGS SLMNDR (<1IN.) IN COBBLE/BOULDER",
+    "BARTON SPRINGS SALAMANDER  (ADULT) ON EXPOSED SUBSTRATE",
+    "BARTON SPGS SALMNDR  (ADULT) > 1 INCH",
+    "NUMBER OF BARTON SPRINGS SALAMANDERS PHOTOGRAPHED",
+    "AUSTIN BLIND SLMNDR (1-2IN.)",
+    "SALAMANDER (UNKNOWN LENGTH)"
+  )) |>
+  arrange(species, measure) |>
+  gt()
+```
+
+After this step, all 53 names fall into a handful of groups:
+
+```{r}
+sal_clean |>
+  group_by(species, measure) |>
+  summarise(n_rows = n(), total = sum(RESULT, na.rm = TRUE), .groups = "drop") |>
+  gt() |>
+  fmt_number(columns = c(n_rows, total), decimals = 0)
+```
+
+Names with neither `BARTON` nor `AUSTIN` (mostly `SALAMANDER (UNKNOWN LENGTH)`) are labelled `Unknown`. We cannot tell which species they are, so they are dropped. They add up to about 856 animals, about 1% of the total.
+
+### Challenge 2: the same animals counted several times
+
+Barton Springs salamanders appear under four measures: a total by size, a breakdown by substrate, adults, and photograph counts. These describe the same animals, so they must not be added together.
+
+```{r}
+bss_sums <- sal_clean |>
+  filter(species == "Barton Springs") |>
+  summarise(
+    all_measures = sum(RESULT, na.rm = TRUE),
+    total_only   = sum(RESULT[measure == "total by size"], na.rm = TRUE)
+  )
+```
+
+Adding every measure gives **`r format(bss_sums$all_measures, big.mark = ",")`** salamanders. Using only `total by size` gives **`r format(bss_sums$total_only, big.mark = ",")`**, a factor of `r round(bss_sums$all_measures / bss_sums$total_only, 1)`. We keep `total by size` because it is the only measure present in every year (1995–2026). All four versions apply this filter before grouping.
+
+## Tool Learning
+
+We wrote the whole project in R first, then translated it into SQL, pandas and Power Query. All four versions use the same steps and table names, so for each new tool the question was always: how do we do this step here? Comparing the versions showed us that the tools look alike but make different default choices. Three examples from our own code:
+
+| Step | R | SQL | pandas |
+|----|----|----|----|
+| Sum rain with `M` days missing | `sum(precip_in, na.rm = TRUE)` | `SUM(...)` | `.agg(rain_in=('rain_in', 'sum'))` |
+| Last rule in `species` / `measure` | `TRUE ~ "Unknown"` | `ELSE 'Unknown'` | `(p.notna(), 'Unknown')` |
+| Check the joins kept every survey | `stopifnot(nrow(final) == nrow(bss))` | `COUNT(*)` query, read by eye | `assert len(final) == len(bss)` |
+
+**Missing values.** R's `sum()` returns `NA` if any day is missing, so we have to write `na.rm = TRUE`. SQL's `SUM` and pandas' `sum` skip missing values by default, so the same step needs no extra argument.
+
+**Fallback rule.** R ends `case_when()` with `TRUE ~` and SQL ends `CASE` with `ELSE`, but pandas' `case_when()` has no "else". We used `p.notna()`, which is true for every row, as the last condition to get the same effect.
+
+**Checking the joins.** R and pandas let us write the check into the code, and both stop with an error if a join adds or drops surveys. SQL has no `assert`, so we can only count the rows and look at the numbers ourselves. In R and pandas the check runs every time the report renders.
+
+**Power Query was the biggest change.** R, SQL and pandas are all code, so once we knew the pipeline in R, the other two were mostly new syntax. Power Query is built by clicking, so we used the course website's Power Query pages next to our R code to find the menu item for each step: Filter Rows for `filter()`, Group By for `group_by()` + `summarise()`, Merge Queries for `left_join()`. The steps with no direct equivalent (skipping the `#` lines, expanding merged columns, case-sensitive formulas, setting chart ranges by hand) are described in the Power Query section above. When the course pages did not cover something, we asked AI, and checked its answers by reading the M code each click generates in the formula bar.
+
+Overall, learning a new tool was much easier once we knew the pipeline in one of them. The steps stay the same, and only how each tool writes them changes. The differences that matter most are in the defaults, such as how missing values are handled, so we learned to check each result instead of assuming a translated line behaves the same way.
 
 ## AI Disclosure
 
