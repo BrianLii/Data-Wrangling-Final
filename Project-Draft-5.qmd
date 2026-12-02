@@ -1,0 +1,834 @@
+---
+format:
+  html:
+    self-contained: true
+    df-print: paged
+editor: visual
+---
+
+```{r}
+#| include: false
+# Checks that R and each package are installed and new enough for this course.
+# Stops with a list of everything that needs fixing, and how to fix it.
+check_course_versions <- function(required, area) {
+  problems <- character(0)
+  to_install <- character(0)
+  found <- character(0)
+  for (name in names(required)) {
+    need <- required[[name]]
+    if (name == "R") {
+      have <- getRversion()
+      if (have < need) {
+        problems <- c(problems, sprintf(
+          "R is version %s; this course needs %s or newer. Install the current R from https://cran.r-project.org/ (see https://howisonlab.github.io/datawrangling/current/rtidyverse/rstudio_installation.html), then reinstall your packages.",
+          have, need))
+      }
+      found <- c(found, paste("R", have))
+    } else if (!nzchar(system.file(package = name))) {
+      problems <- c(problems, sprintf("%s is not installed.", name))
+      to_install <- c(to_install, name)
+    } else {
+      have <- packageVersion(name)
+      if (have < need) {
+        problems <- c(problems, sprintf(
+          "%s is version %s; this course needs %s or newer.", name, have, need))
+        to_install <- c(to_install, name)
+      } else if (isNamespaceLoaded(name) && getNamespaceVersion(name) != have) {
+        problems <- c(problems, sprintf(
+          "%s %s is installed, but this R session is still using %s. Restart R.",
+          name, have, getNamespaceVersion(name)))
+      }
+      found <- c(found, paste(name, have))
+    }
+  }
+  if (length(problems) > 0) {
+    fix <- "In RStudio choose Session > Restart R"
+    if (length(to_install) > 0) {
+      fix <- paste0(fix, ", then run this in the Console:\n  install.packages(c(",
+                    paste0('"', to_install, '"', collapse = ", "), "))\n")
+    }
+    stop("Course setup (", area, ") found problems:\n  - ",
+         paste(problems, collapse = "\n  - "), "\n\n",
+         fix, "\nThen run the setup chunk(s) again.", call. = FALSE)
+  }
+  cat("Course setup OK (", area, "): ", paste(found, collapse = ", "), "\n", sep = "")
+}
+
+check_course_versions(c(
+  R = "4.5.0",         # CRAN builds Mac/Windows packages for the current and previous R only
+  tidyverse = "2.0.0",
+  dplyr = "1.2.0",     # recode_values() and replace_values()
+  tidyr = "1.3.0",     # separate_wider_delim()
+  gt = "1.0.0",        # needed by gtExtras
+  gtExtras = "0.6.1"   # works with ggplot2 4
+), "R")
+
+library(tidyverse)
+library(gt)
+library(gtExtras)
+```
+
+## Project Summary
+
+We ask whether **recent rainfall** and **water temperature** are related to the number of Barton Springs salamanders observed in City of Austin surveys. We expect counts to rise after heavy rain. We join three datasets from three organizations:
+
+| \# | Dataset | Organization | Content | URL |
+|---------------|---------------|---------------|---------------|---------------|
+| 1 | Barton Springs Salamanders DO and Flow | City of Austin | Salamander surveys and water quality, 1995–2026 | <https://data.austintexas.gov/Environment/Barton-Springs-Salamanders-DO-and-Flow/pyic-v8yf/about_data> |
+| 2 | Austin daily temperature and precipitation | NWS (weather.gov) | Daily weather, 2000–2026 | <https://www.weather.gov/wrh/climate?wfo=ewx&tab=cliplot&sid=AUSthr> |
+| 3 | Barton Springs daily water temperature (site 08155500) | USGS | Daily mean water temperature, 2003–2026 | <https://waterdata.usgs.gov/monitoring-location/USGS-08155500/> |
+
+## Data Sources
+
+```{r}
+#| label: setup
+sal  <- read_csv("data/salamander/salamander.csv", show_col_types = FALSE)
+nws  <- read_csv("data/weathergov/austin_daily.csv", show_col_types = FALSE)
+usgs <- read_tsv("data/usgs/usgs_08155500_temp.tsv", comment = "#",
+                 show_col_types = FALSE)
+```
+
+### 1. Salamander surveys (City of Austin)
+
+Each row is a single measurement taken at one spring on one survey day. `SAMPLE_DATE` is the date and time of the survey, and `SITE_NAME` is the spring where it was taken (Barton, Eliza, Old Mill or Upper Barton Spring), with its coordinates in `LON_DD_WGS84` and `LAT_DD_WGS84`. `PARAM_TYPE` is the broad category of the measurement (`Salamanders`, `Oxygen`, `Flow/Rainfall`, and so on), `PARAMETER` is exactly what was measured (for example `DISSOLVED OXYGEN` or a salamander count for one size class), `RESULT` is the measured value, and `UNIT` is its unit (`Count` for salamanders, `MG/L` for oxygen). `SAMPLE_DATE` is stored as text in month/day/year format with a time (`10/21/2026 11:15:00 AM`), so it has to be parsed into a date before we can group by month.
+
+```{r}
+sal |>
+  filter(PARAM_TYPE == "Salamanders") |>
+  select(SAMPLE_DATE, SITE_NAME, PARAMETER, RESULT, UNIT) |>
+  head(5) |>
+  gt()
+```
+
+### 2. Daily weather (NWS)
+
+Each row is one day of Austin weather, from 2000 to 2026. `date` is the day, `max_temp_f`, `min_temp_f` and `avg_temp_f` are that day's highest, lowest and average air temperature in °F, and `precip_in` is that day's rainfall in inches. Besides numbers, `precip_in` contains `T` (trace, rain too small to measure) and `M` (missing). So we have to read it as text then do some transformation.
+
+```{r}
+nws |> head(4) |> gt()
+```
+
+### 3. Water temperature (USGS)
+
+Each row is one day of readings from the USGS gauge at Barton Springs, from June 2003 to 2026. `agency_cd` is the agency that collected the data (`USGS`), `site_no` is the gauge number (`08155500`), and `datetime` is the day. `136049_00010_00003` is the daily mean water temperature in °C; the name is a USGS code (time series 136049, parameter 00010 = water temperature, statistic 00003 = mean). `136049_00010_00003_cd` is its quality code: `A` approved, `P` provisional, `e` estimated. Directly under the header there is also a format row (`5s`, `15s`, `20d`, ...) that is not data, which makes every column read as text. We use `datetime` and the temperature column.
+
+```{r}
+usgs |> head(3) |> gt()
+```
+
+## Workflow
+
+1.  Read the three files.
+2.  Standardize the salamander parameter names, keep one non-overlapping count measure, and total it per site and survey date.
+3.  Clean daily rain (`T`, `M`) and total it by month. Drop the USGS format row and average water temperature by month.
+4.  Use `left_join` to attach this month's rain, last month's rain and this month's water temperature to each survey, and check that the row count does not change.
+5.  Plot salamander counts against rain and water temperature.
+
+All three tables share a key, `month_id = year * 12 + month`. Last month is `month_id - 1`, so no date arithmetic is needed.
+
+The next four sections run this workflow in R, SQL, pandas and Excel Power Query. After them, the Challenges section explains the two hardest problems in the salamander data and how all four versions solve them.
+
+## R
+
+```{r}
+# Salamanders: keep count rows, label each PARAMETER by species and measure
+sal_clean <- sal |>
+  filter(PARAM_TYPE == "Salamanders", UNIT == "Count") |>
+  mutate(
+    # Match keywords, not whole names, so all 53 spellings find their group.
+    # case_when() uses the first rule that matches; TRUE catches the rest.
+    species = case_when(
+      str_detect(PARAMETER, "BARTON") ~ "Barton Springs",
+      str_detect(PARAMETER, "AUSTIN") ~ "Austin blind",
+      TRUE ~ "Unknown"
+    ),
+    # The spaces around IN and ON matter: without them, size names such as
+    # "(1-2IN.)" and "> 1 INCH" would be mislabelled as "by substrate".
+    measure = case_when(
+      str_detect(PARAMETER, "TOTAL") ~ "total by size",
+      str_detect(PARAMETER, " IN | ON ") ~ "by substrate",
+      str_detect(PARAMETER, "PHOTOGRAPHED") ~ "photographed",
+      TRUE ~ "other"
+    ),
+    # SAMPLE_DATE is text like "10/21/2026 11:15:00 AM". Dropping the time
+    # makes two readings on the same day count as one survey.
+    survey_date = as_date(mdy_hms(SAMPLE_DATE))
+  )
+
+# One row per survey: Barton Springs salamanders, "total by size" only
+bss <- sal_clean |>
+  filter(species == "Barton Springs", measure == "total by size") |>
+  # Each size class is its own row, so add them up to get one count per survey.
+  group_by(SITE_NAME, survey_date) |>
+  summarise(bss_total = sum(RESULT, na.rm = TRUE), .groups = "drop") |>
+  # Counting months from year 0 makes December -> January a step of 1,
+  # so last month is always month_id - 1, even across years.
+  mutate(
+    month_id = year(survey_date) * 12 + month(survey_date),
+    prev_month_id = month_id - 1
+  ) |>
+  arrange(survey_date)
+
+# Daily rain -> monthly rain
+rain_month <- nws |>
+  mutate(
+    # T (trace) and M (missing) keep the column as text. Every branch of
+    # case_when() must return the same type, so recode as text, then convert.
+    precip_in = case_when(
+      precip_in == "T" ~ "0.005",
+      precip_in == "M" ~ NA_character_,
+      TRUE ~ precip_in
+    ),
+    precip_in = as.numeric(precip_in),
+    month_id = year(date) * 12 + month(date)
+  ) |>
+  group_by(month_id) |>
+  # Without na.rm, one missing day would make the whole month NA.
+  summarise(rain_in = sum(precip_in, na.rm = TRUE), .groups = "drop")
+
+# Daily water temperature -> monthly mean
+temp_month <- usgs |>
+  # The row under the header ("5s", "15s", ...) describes the format, not data.
+  # It is the only row whose agency_cd is not "USGS".
+  filter(agency_cd == "USGS") |>
+  # That format row made every column text, so convert the temperature.
+  # Backticks are needed because the column name starts with a digit.
+  transmute(
+    date = ymd(datetime),
+    water_temp_c = as.numeric(`136049_00010_00003`)
+  ) |>
+  mutate(month_id = year(date) * 12 + month(date)) |>
+  group_by(month_id) |>
+  summarise(water_temp_c = mean(water_temp_c, na.rm = TRUE), .groups = "drop")
+
+# Attach this month's rain, last month's rain and this month's temperature
+final <- bss |>
+  left_join(rain_month, by = "month_id") |>
+  # Join rain_month a second time for last month. Renaming its columns lets it
+  # match prev_month_id and keeps its rain_in from clashing with the first join.
+  left_join(
+    rain_month |> rename(prev_month_id = month_id, rain_prev_month = rain_in),
+    by = "prev_month_id"
+  ) |>
+  left_join(temp_month, by = "month_id")
+
+# Stop if the joins added or dropped any surveys
+stopifnot(nrow(final) == nrow(bss))
+
+# Show recent surveys: the earliest ones have no rain or temperature data yet.
+final |>
+  filter(survey_date >= "2016-03-01") |>
+  select(SITE_NAME, survey_date, bss_total, rain_in, rain_prev_month, water_temp_c) |>
+  head(3) |>
+  gt()
+```
+
+### Transformations
+
+- **Salamanders:** kept only salamander count rows, turned `PARAMETER` into `species` and `measure` (Challenge 1 below), parsed `SAMPLE_DATE` from text into a date, kept only Barton Springs `total by size` (Challenge 2 below), and summed the size classes into one count per site and survey day (`bss`).
+- **Rain:** recoded `T` to 0.005 inches and `M` to `NA`, converted `precip_in` to a number, and summed it by month (`rain_month`).
+- **Water temperature:** dropped the format row by keeping only `agency_cd == "USGS"`, converted the temperature column to a number, and averaged it by month (`temp_month`).
+- **Join key:** built `month_id = year * 12 + month` in all three tables; last month is simply `month_id - 1`.
+- **Joining:** three `left_join`s attach this month's rain, last month's rain and this month's water temperature to every survey, and `stopifnot` checks that the number of surveys does not change.
+
+After the joins, each of the `r nrow(final)` surveys is still one row. The salamander surveys start in 1995, but the rain data starts in 2000 and the water temperature data in June 2003, so the earliest surveys get `NA` for those columns (`r sum(is.na(final$rain_in))` without rain, `r sum(is.na(final$water_temp_c))` without water temperature). We keep these surveys in the table; they simply do not appear in the plots below.
+
+### Result
+
+Each point is one survey. Counts range from 0 to over 1,000, so the y axis is on a log scale; we plot count + 1 because the log of 0 is undefined.
+
+```{r}
+#| fig-cap: "Salamander count against rain in the previous month."
+ggplot(final, aes(rain_prev_month, bss_total + 1)) +
+  geom_point(alpha = 0.3) +
+  scale_y_log10() +
+  labs(x = "Rain in previous month (inches)",
+       y = "Salamanders counted + 1 (log scale)")
+```
+
+Rain does not show the pattern we expected. At every rain level the counts spread from zero to several hundred, with no upward slope. The wettest months (over 6 inches) do not have higher counts; if anything they are lower, and there are only a few of them.
+
+```{r}
+#| fig-cap: "Salamander count against mean water temperature in the same month."
+ggplot(final, aes(water_temp_c, bss_total + 1)) +
+  geom_point(alpha = 0.3) +
+  scale_y_log10() +
+  labs(x = "Mean water temperature this month (°C)",
+       y = "Salamanders counted + 1 (log scale)")
+```
+
+Water temperature barely changes. Because the springs are fed by groundwater, almost all months fall between 21 and 22 °C. The high counts cluster in that range, but so do most surveys, so this does not show that temperature drives the counts.
+
+Overall, neither rain nor water temperature has a clear relationship with salamander counts, which does not support our initial expectation.
+
+## SQL
+
+Load the three files into an in-memory DuckDB database, one table each:
+
+```{r}
+library(DBI)
+con <- dbConnect(duckdb::duckdb())
+
+dbExecute(con, "CREATE TABLE sal AS
+  SELECT * FROM read_csv_auto('data/salamander/salamander.csv')")
+dbExecute(con, "CREATE TABLE nws AS
+  SELECT * FROM read_csv_auto('data/weathergov/austin_daily.csv')")
+dbExecute(con, "CREATE TABLE usgs AS
+  SELECT * FROM read_csv_auto('data/usgs/usgs_08155500_temp.tsv',
+                              delim = '\t', comment = '#')")
+```
+
+Salamanders: keep count rows and label each `PARAMETER` by species and measure.
+
+```{sql}
+--| connection: con
+CREATE TABLE sal_clean AS
+SELECT SITE_NAME, PARAMETER, RESULT,
+       CAST(SAMPLE_DATE AS DATE) AS survey_date,
+       CASE WHEN PARAMETER LIKE '%BARTON%' THEN 'Barton Springs'
+            WHEN PARAMETER LIKE '%AUSTIN%' THEN 'Austin blind'
+            ELSE 'Unknown' END AS species,
+       CASE WHEN PARAMETER LIKE '%TOTAL%' THEN 'total by size'
+            WHEN PARAMETER LIKE '% IN %' OR PARAMETER LIKE '% ON %' THEN 'by substrate'
+            WHEN PARAMETER LIKE '%PHOTOGRAPHED%' THEN 'photographed'
+            ELSE 'other' END AS measure
+FROM sal
+WHERE PARAM_TYPE = 'Salamanders' AND UNIT = 'Count'
+```
+
+One row per survey: Barton Springs `total by size` only, with this month's and last month's `month_id`.
+
+```{sql}
+--| connection: con
+CREATE TABLE bss AS
+SELECT SITE_NAME, survey_date,
+       SUM(RESULT) AS bss_total,
+       year(survey_date) * 12 + month(survey_date) AS month_id,
+       year(survey_date) * 12 + month(survey_date) - 1 AS prev_month_id
+FROM sal_clean
+WHERE species = 'Barton Springs' AND measure = 'total by size'
+GROUP BY SITE_NAME, survey_date
+```
+
+Daily rain to monthly rain. `T` (trace) counts as 0.005 inches and `M` (missing) as `NULL`, which `SUM` skips.
+
+```{sql}
+--| connection: con
+CREATE TABLE rain_month AS
+SELECT year(date) * 12 + month(date) AS month_id,
+       SUM(CASE WHEN precip_in = 'T' THEN 0.005
+                WHEN precip_in = 'M' THEN NULL
+                ELSE CAST(precip_in AS DOUBLE) END) AS rain_in
+FROM nws
+GROUP BY month_id
+```
+
+Daily water temperature to monthly mean.
+
+```{sql}
+--| connection: con
+CREATE TABLE temp_month AS
+SELECT year(CAST(datetime AS DATE)) * 12 + month(CAST(datetime AS DATE)) AS month_id,
+       AVG(CAST("136049_00010_00003" AS DOUBLE)) AS water_temp_c
+FROM usgs
+WHERE agency_cd = 'USGS'          -- drops the format row
+GROUP BY month_id
+```
+
+Attach this month's rain, last month's rain and this month's temperature to each survey. `rain_month` is joined twice, once on each key.
+
+```{sql}
+--| connection: con
+CREATE TABLE final AS
+SELECT b.SITE_NAME, b.survey_date, b.bss_total,
+       r0.rain_in, r1.rain_in AS rain_prev_month, t.water_temp_c
+FROM bss b
+LEFT JOIN rain_month r0 ON r0.month_id = b.month_id
+LEFT JOIN rain_month r1 ON r1.month_id = b.prev_month_id
+LEFT JOIN temp_month t  ON t.month_id = b.month_id
+```
+
+Check that the joins did not add or drop surveys, and count how many have rain and temperature data:
+
+```{sql}
+--| connection: con
+SELECT (SELECT COUNT(*) FROM bss) AS surveys_before_join,
+       COUNT(*) AS rows_after_join,
+       COUNT(rain_in) AS has_rain,
+       COUNT(water_temp_c) AS has_temp
+FROM final
+```
+
+### Transformations
+
+- **Salamanders:** `WHERE` keeps only count rows, two `CASE WHEN ... LIKE` expressions build `species` and `measure`, and `CAST(SAMPLE_DATE AS DATE)` gives the survey date. DuckDB already reads `SAMPLE_DATE` as a `TIMESTAMP`, so no text parsing is needed. `GROUP BY SITE_NAME, survey_date` then sums `total by size` into one row per survey (`bss`).
+- **Rain:** a `CASE WHEN` recodes `T` to 0.005 and `M` to `NULL` inside the monthly `SUM` (`rain_month`).
+- **Water temperature:** `WHERE agency_cd = 'USGS'` drops the format row, and `AVG(CAST(... AS DOUBLE))` gives the monthly mean (`temp_month`).
+- **Join key:** the same `month_id = year * 12 + month`, with `prev_month_id = month_id - 1`.
+- **Joining:** three `LEFT JOIN`s build `final`, and the count query checks that the number of surveys did not change.
+
+### Result
+
+```{r}
+sql_final <- dbGetQuery(con, "SELECT * FROM final")
+
+# R
+final |>
+  summarise(
+    surveys        = n(),
+    salamanders    = sum(bss_total),
+    mean_rain_prev = mean(rain_prev_month, na.rm = TRUE),
+    mean_temp      = mean(water_temp_c, na.rm = TRUE)
+  ) |>
+  gt() |>
+  fmt_number(columns = c(mean_rain_prev, mean_temp), decimals = 3)
+
+sql_final |>
+  summarise(
+    surveys        = n(),
+    salamanders    = sum(bss_total),
+    mean_rain_prev = mean(rain_prev_month, na.rm = TRUE),
+    mean_temp      = mean(water_temp_c, na.rm = TRUE)
+  ) |>
+  gt() |>
+  fmt_number(columns = c(mean_rain_prev, mean_temp), decimals = 3)
+```
+
+The SQL version produces the same final table as the R version.
+
+## Pandas
+
+Set up Python through reticulate. `py_require()` has to run before the first Python chunk.
+
+```{r}
+# needs check_course_versions() from the Course setup (R) chunk
+check_course_versions(c(
+  reticulate = "1.41.0"  # py_require()
+), "Python")
+```
+
+```{r}
+library(reticulate)
+# reticulate sets up a Python with these packages for us (the first run downloads them).
+# This must run before any python chunk: if Python has already started, restart R first.
+py_require(c(
+  "pandas>=3.0"          # pd.col() in assign
+), python_version = ">=3.11")
+```
+
+```{python}
+import sys
+import pandas as pd
+
+print("Course setup OK (Python): Python", sys.version.split()[0], "pandas", pd.__version__)
+```
+
+Read the three datasets:
+
+```{python}
+sal = pd.read_csv('data/salamander/salamander.csv')
+nws = pd.read_csv('data/weathergov/austin_daily.csv')
+usgs = pd.read_csv('data/usgs/usgs_08155500_temp.tsv', sep='\t', comment='#')
+```
+
+`pd.read_csv()` does what `CREATE TABLE ... AS SELECT * FROM read_csv_auto(...)` does in the SQL version. The USGS file is tab-separated, so `sep='\t'` plays the role of `delim = '\t'`, and `comment='#'` skips the metadata lines that start with `#`.
+
+Salamanders: keep count rows and label each `PARAMETER` by species and measure, like the SQL `sal_clean` table.
+
+```{python}
+p = pd.col('PARAMETER')
+
+sal_clean = (
+    sal
+    .query("PARAM_TYPE == 'Salamanders' and UNIT == 'Count'")
+    .assign(
+        survey_date=pd.col('SAMPLE_DATE').astype('datetime64[ns]').dt.normalize(),
+        species=p.case_when([
+            (p.str.contains('BARTON'), 'Barton Springs'),
+            (p.str.contains('AUSTIN'), 'Austin blind'),
+            (p.notna(), 'Unknown'),
+        ]),
+        measure=p.case_when([
+            (p.str.contains('TOTAL'), 'total by size'),
+            (p.str.contains(' IN | ON '), 'by substrate'),
+            (p.str.contains('PHOTOGRAPHED'), 'photographed'),
+            (p.notna(), 'other'),
+        ]),
+    )
+)
+
+sal_clean
+```
+
+- `.query()` keeps rows where `PARAM_TYPE` is `Salamanders` and `UNIT` is `Count`.
+- `.assign()` adds `survey_date`, `species` and `measure`. `.dt.normalize()` drops the time of day, like `as_date()` in R, so that two readings on the same day count as one survey.
+- `case_when()` with `str.contains()` matches keywords instead of whole names, so the different spellings of each name end up in the same group. Like R's `case_when()`, the first rule that matches wins. The last rule, `p.notna()`, is always true here and plays the role of `TRUE ~` in R.
+
+The whole pipeline is wrapped in parentheses so the steps can be chained.
+
+```{python}
+bss = (
+    sal_clean
+    .query("species == 'Barton Springs' and measure == 'total by size'")
+    .groupby(['SITE_NAME', 'survey_date'], as_index=False)
+    .agg(bss_total=('RESULT', 'sum'))
+    .assign(
+        month_id=pd.col('survey_date').dt.year * 12 + pd.col('survey_date').dt.month,
+        prev_month_id=pd.col('month_id') - 1,
+    )
+)
+
+bss
+```
+
+One row per survey: keep only `total by size`, because the other measures count the same animals again. `.groupby()` and `.agg()` sum the counts for each site and date, and `.assign()` adds `month_id` from `.dt.year` and `.dt.month`. `prev_month_id` can use `month_id` in the same `.assign()`, because the columns are added in order.
+
+```{python}
+rain_month = (
+    nws
+    .assign(
+        date=pd.col('date').astype('datetime64[ns]'),
+        rain_in=pd.col('precip_in').replace({'T': '0.005', 'M': None}).astype('float64'),
+        month_id=pd.col('date').dt.year * 12 + pd.col('date').dt.month,
+    )
+    .groupby('month_id', as_index=False)
+    .agg(rain_in=('rain_in', 'sum'))
+)
+
+rain_month
+```
+
+Rain: `.replace()` recodes `T` (trace) to 0.005 and `M` (missing) to a missing value, and `.astype('float64')` turns the column into numbers. The daily values are then summed by month; like `sum(na.rm = TRUE)` in R, missing days are skipped.
+
+```{python}
+temp_month = (
+    usgs
+    .query("agency_cd == 'USGS'")
+    .assign(
+        date=pd.col('datetime').astype('datetime64[ns]'),
+        water_temp_c=pd.col('136049_00010_00003').astype('float64'),
+        month_id=pd.col('date').dt.year * 12 + pd.col('date').dt.month,
+    )
+    .groupby('month_id', as_index=False)
+    .agg(water_temp_c=('water_temp_c', 'mean'))
+)
+
+temp_month
+```
+
+Water temperature: `.query("agency_cd == 'USGS'")` drops the format row under the header, the temperature column is cast to `float64`, and `.agg()` takes the monthly mean.
+
+```{python}
+final = (
+    bss
+    .merge(rain_month, on='month_id', how='left')
+    .merge(
+        rain_month.rename(columns={'month_id': 'prev_month_id',
+                                   'rain_in': 'rain_prev_month'}),
+        on='prev_month_id', how='left',
+    )
+    .merge(temp_month, on='month_id', how='left')
+)
+
+assert len(final) == len(bss)   # left joins must not add or drop surveys
+
+final
+```
+
+Joining: three left `.merge()`s attach this month's rain, last month's rain (by renaming `month_id` to `prev_month_id`) and this month's water temperature. `rain_month` and `temp_month` only have the key and one value column, so no column selection is needed. The `assert` checks that the joins did not add or drop surveys.
+
+```{python}
+pd.DataFrame({
+    'surveys_before_join': [len(bss)],
+    'rows_after_join': [len(final)],
+    'has_rain': [final['rain_in'].count()],
+    'has_temp': [final['water_temp_c'].count()],
+})
+```
+
+How many surveys have rain and temperature values.
+
+## Excel Power Query
+
+### 1. Load the data
+
+Load each file with **Data → Get Data → From File → From Text/CSV**, then choose **Transform Data** to open it in Power Query:
+
+| Query | File | Delimiter | Steps Power Query adds |
+|------------------|------------------|------------------|------------------|
+| `sal_raw` | `salamander.csv` | Comma | Promoted headers; Changed type (`SAMPLE_DATE` as date/time, `RESULT` as number) |
+| `nws_raw` | `austin_daily.csv` | Comma | Promoted headers; Changed type (`date` as date, `precip_in` as text) |
+| `usgs_raw` | `usgs_08155500_temp.tsv` | Tab | Changed type (all five columns as text) |
+
+`precip_in` stays text because it contains `T` and `M`; it is converted in step 4.
+
+Power Query cannot skip lines that start with `#`, so `usgs_raw` keeps the metadata lines as rows. That is also why its headers are not promoted: the first row is a comment, not `agency_cd`. The columns stay `Column1` to `Column5` and are cleaned in step 5.
+
+### 2. Salamanders: `sal_clean`
+
+Create a reference to `sal_raw` and name it `sal_clean`. Filter `PARAM_TYPE` to `Salamanders`.
+
+**Add Column → Conditional Column** builds `Species`:
+
+``` powerquery
+if Text.Contains([PARAMETER], "BARTON") then "Barton Springs"
+else if Text.Contains([PARAMETER], "AUSTIN") then "Austin Blind"
+else "Unknown"
+```
+
+**Add Column → Custom Column** builds `Measure`:
+
+``` powerquery
+if Text.Contains([PARAMETER], "TOTAL", Comparer.OrdinalIgnoreCase) then "total by size"
+else if Text.Contains([PARAMETER], " IN ", Comparer.OrdinalIgnoreCase)
+     or Text.Contains([PARAMETER], " ON ", Comparer.OrdinalIgnoreCase) then "by substrate"
+else if Text.Contains([PARAMETER], "PHOTOGRAPHED", Comparer.OrdinalIgnoreCase) then "photographed"
+else "other"
+```
+
+`if ... else if` checks the rules from top to bottom and uses the first one that matches.
+
+**Survey date.** To keep only the date part of `SAMPLE_DATE`, select it and choose **Add Column → Date → Date Only**. This adds a new date column, renamed `Survey_Date`, and keeps the original.
+
+### 3. One row per survey: `bss`
+
+Filter `Species` to `Barton Springs` and `Measure` to `total by size`.
+
+![Filter to Barton Springs, total by size](Excel/images/01-bss-filter.png)
+
+**Group the surveys** with **Home → Group By → Advanced**: group by `SITE_NAME` and `Survey_Date`, and sum `RESULT` into `bss_total`.
+
+![Group by SITE_NAME and Survey_Date](Excel/images/02-bss-group-by.png)
+
+**Join key.** Make the shared key for joining the three datasets with **Add Column → Custom Column**, named `month_id`:
+
+![Custom column dialog](Excel/images/03-bss-month-id.png)
+
+``` powerquery
+Date.Year([Survey_Date]) * 12 + Date.Month([Survey_Date])
+```
+
+Add `prev_month_id` the same way, with `[month_id] - 1`:
+
+![bss with month_id and prev_month_id](Excel/images/04-bss-prev-month-id.png)
+
+### 4. Rain: `rain_month`
+
+Create a reference to `nws_raw` and name it `rain_month`.
+
+**Recode and convert `precip_in`** with **Add Column → Custom Column**, named `precip_clean`:
+
+``` powerquery
+if [precip_in] = "T" then 0.005
+else if [precip_in] = "M" then null
+else try Number.FromText([precip_in], "en-US") otherwise null
+```
+
+**Join key.** Add `month_id` with a custom column:
+
+``` powerquery
+Date.Year([date]) * 12 + Date.Month([date])
+```
+
+**Monthly total.** **Home → Group By**: group by `month_id`, sum `precip_clean` into `rain_in`. `List.Sum` skips the `null` days.
+
+> **Note:** This step gave us trouble because Power Query formulas are case sensitive. At first every cell said `Error`; we had to make every capital letter match the column names.
+
+### 5. Water temperature: `usgs_clean`
+
+The `#` metadata lines at the top of `usgs_raw` have to go.
+
+![usgs_raw with the metadata rows](Excel/images/06-usgs-raw.png)
+
+`agency_cd` is the real header. Filter `Column1` to keep only `USGS`, which removes the metadata lines, the header row and the format row (`5s`, `15s`, ...).
+
+![Filter Column1 to USGS](Excel/images/07-usgs-filter.png)
+
+Rename the columns to `date` and `water_temp_c`, change their types to date/time and decimal number, and add `month_id`:
+
+![month_id for usgs_clean](Excel/images/08-usgs-month-id.png)
+
+Take the monthly mean with **Home → Group By → Advanced**: group by `month_id`, average `water_temp_c`.
+
+![Monthly average water temperature](Excel/images/09-usgs-group-by.png)
+
+### 6. Last month's rain: `rain_prev_month`
+
+Reference `rain_month` and rename `month_id` to `prev_month_id` and `rain_in` to `rain_prev_month`.
+
+![rain_prev_month](Excel/images/10-rain-prev-month.png)
+
+### 7. Join: `final`
+
+Four tables are now ready: `bss`, `rain_month`, `rain_prev_month` and `usgs_clean`. In the `bss` query, use **Home → Merge Queries** three times, with **Left outer** each time, then rename the query to `final`:
+
+| Right table       | Key in `bss`    | Key in right table | Matched rows |
+|-------------------|-----------------|--------------------|--------------|
+| `rain_month`      | `month_id`      | `month_id`         | 836 of 966   |
+| `rain_prev_month` | `prev_month_id` | `prev_month_id`    | 835 of 966   |
+| `usgs_clean`      | `month_id`      | `month_id`         | 718 of 966   |
+
+![Merge with rain_month](Excel/images/11-merge-rain.png)
+
+After each merge, expand the new column and tick only the value column (`rain_in`, `rain_prev_month`, `water_temp_c`), not the key.
+
+![Expand only rain_in](Excel/images/12-merge-expand.png)
+
+![Merge with rain_prev_month](Excel/images/13-merge-rain-prev.png)
+
+The merged column is already called `rain_prev_month`, so Power Query names the expanded column `rain_prev_month.1`.
+
+![Merge with usgs_clean](Excel/images/14-merge-temp.png)
+
+A left outer join keeps every row of `bss`, so `final` still has 966 surveys. Surveys without a match get `null` (the salamander data starts in 1995, the rain data in 2000 and the water temperature data in June 2003).
+
+**Final table:**
+
+| Column              | Meaning                           |
+|---------------------|-----------------------------------|
+| `SITE_NAME`         | survey location                   |
+| `Survey_Date`       | survey date                       |
+| `bss_total`         | salamanders counted               |
+| `month_id`          | survey month key                  |
+| `prev_month_id`     | previous month key                |
+| `rain_in`           | rainfall this month               |
+| `rain_prev_month.1` | rainfall last month               |
+| `water_temp_c`      | mean water temperature this month |
+
+![final](Excel/images/15-final.png)
+
+**Home → Close & Load To → Table** puts the final table on a sheet in Excel.
+
+### 8. Charts
+
+Scatter plot with `bss_total` on the x axis and `rain_prev_month.1` on the y axis. The y axis is set to a logarithmic scale, base 10.
+
+![Salamander count and rain in the previous month](Excel/images/16-chart-rain.png)
+
+A second scatter plot has `bss_total` on the x axis and `water_temp_c` on the y axis, with the y axis set from 18 to 23 °C. **Select Data** sets the ranges by hand (x = `final!$C$2:$C$967`, y = `final!$H$2:$H$967`), because `water_temp_c` has blank cells and Excel otherwise plots both columns against the row number.
+
+![Salamander count and water temperature](Excel/images/17-chart-temp.png)
+
+Neither chart shows a clear pattern. High counts appear at every rain level, from under 1 inch to about 8 inches, and the wettest months do not have the highest counts. Water temperature stays between about 21 and 22 °C for most surveys, so the high counts fall in that range simply because most surveys do.
+
+## Challenges
+
+The two hardest problems were in the salamander data, and all four versions solve them the same way. The tables below come from the R version.
+
+### Challenge 1: one species, many spellings
+
+There are 53 salamander count parameters, with spellings such as `SLMNDR`, `SALMNDR`, `SALAMANDER` and `BSS`. The first 10 of them:
+
+```{r}
+sal |>
+  filter(PARAM_TYPE == "Salamanders", UNIT == "Count") |>
+  distinct(PARAMETER) |>
+  arrange(PARAMETER) |>
+  head(10) |>
+  gt()
+```
+
+Listing all 53 names by hand would be long and easy to get wrong. Instead, the step that builds `sal_clean` looks for a few keywords that every spelling of the same thing shares, and turns each name into two clean columns:
+
+- `species`: names containing `BARTON` become `Barton Springs`; names containing `AUSTIN` become `Austin blind`. This works whether the name says `SPRINGS` or `SPGS`, `SLMNDR` or `SALAMANDER`.
+- `measure`: names containing `TOTAL` become `total by size`; names containing `IN` or `ON` (in cobble, on exposed substrate, ...) become `by substrate`; names containing `PHOTOGRAPHED` become `photographed`; everything else becomes `other`.
+
+All four versions use the same keywords: `str_detect()` in R, `LIKE '%BARTON%'` in SQL, `str.contains()` in pandas and `Text.Contains()` in Power Query. Each checks the rules from top to bottom and uses the first one that matches. Here is how some of the messy names come out:
+
+```{r}
+sal_clean |>
+  distinct(PARAMETER, species, measure) |>
+  filter(PARAMETER %in% c(
+    "BARTON SPRINGS SLMNDR  (TOTAL <1IN.)",
+    "BARTON SPRINGS SLMNDR (TOTAL 1-2IN.)",
+    "BARTON SPRINGS SLMNDR (<1IN.) IN COBBLE/BOULDER",
+    "BARTON SPRINGS SALAMANDER  (ADULT) ON EXPOSED SUBSTRATE",
+    "BARTON SPGS SALMNDR  (ADULT) > 1 INCH",
+    "NUMBER OF BARTON SPRINGS SALAMANDERS PHOTOGRAPHED",
+    "AUSTIN BLIND SLMNDR (1-2IN.)",
+    "SALAMANDER (UNKNOWN LENGTH)"
+  )) |>
+  arrange(species, measure) |>
+  gt()
+```
+
+After this step, all 53 names fall into a handful of groups:
+
+```{r}
+sal_clean |>
+  group_by(species, measure) |>
+  summarise(n_rows = n(), total = sum(RESULT, na.rm = TRUE), .groups = "drop") |>
+  gt() |>
+  fmt_number(columns = c(n_rows, total), decimals = 0)
+```
+
+Names with neither `BARTON` nor `AUSTIN` (mostly `SALAMANDER (UNKNOWN LENGTH)`) are labelled `Unknown`. We cannot tell which species they are, so they are dropped. They add up to about 856 animals, about 1% of the total.
+
+### Challenge 2: the same animals counted several times
+
+Barton Springs salamanders appear under four measures: a total by size, a breakdown by substrate, adults, and photograph counts. These describe the same animals, so they must not be added together.
+
+```{r}
+bss_sums <- sal_clean |>
+  filter(species == "Barton Springs") |>
+  summarise(
+    all_measures = sum(RESULT, na.rm = TRUE),
+    total_only   = sum(RESULT[measure == "total by size"], na.rm = TRUE)
+  )
+```
+
+Adding every measure gives **`r format(bss_sums$all_measures, big.mark = ",")`** salamanders. Using only `total by size` gives **`r format(bss_sums$total_only, big.mark = ",")`**, a factor of `r round(bss_sums$all_measures / bss_sums$total_only, 1)`. We keep `total by size` because it is the only measure present in every year (1995–2026). All four versions apply this filter before grouping.
+
+## Tool Learning
+
+We wrote the whole project in R first, then translated it into SQL, pandas and Power Query. All four versions use the same steps and table names, so for each new tool the question was always: how do we do this step here? Comparing the versions showed us that the tools look alike but make different default choices. Three examples from our own code:
+
+| Step | R | SQL | pandas |
+|------------------|------------------|------------------|------------------|
+| Sum rain with `M` days missing | `sum(precip_in, na.rm = TRUE)` | `SUM(...)` | `.agg(rain_in=('rain_in', 'sum'))` |
+| Last rule in `species` / `measure` | `TRUE ~ "Unknown"` | `ELSE 'Unknown'` | `(p.notna(), 'Unknown')` |
+| Check the joins kept every survey | `stopifnot(nrow(final) == nrow(bss))` | `COUNT(*)` query, read by eye | `assert len(final) == len(bss)` |
+
+**Missing values.** R's `sum()` returns `NA` if any day is missing, so we have to write `na.rm = TRUE`. SQL's `SUM` and pandas' `sum` skip missing values by default, so the same step needs no extra argument.
+
+**Fallback rule.** R ends `case_when()` with `TRUE ~` and SQL ends `CASE` with `ELSE`, but pandas' `case_when()` has no "else". We used `p.notna()`, which is true for every row, as the last condition to get the same effect.
+
+**Checking the joins.** R and pandas let us write the check into the code, and both stop with an error if a join adds or drops surveys. SQL has no `assert`, so we can only count the rows and look at the numbers ourselves. In R and pandas the check runs every time the report renders.
+
+**Power Query was the biggest change.** R, SQL and pandas are all code, so once we knew the pipeline in R, the other two were mostly new syntax. Power Query is built by clicking, so we used the course website's Power Query pages next to our R code to find the menu item for each step: Filter Rows for `filter()`, Group By for `group_by()` + `summarise()`, Merge Queries for `left_join()`. The steps with no direct equivalent (skipping the `#` lines, expanding merged columns, case-sensitive formulas, setting chart ranges by hand) are described in the Power Query section above. When the course pages did not cover something, we asked AI, and checked its answers by reading the M code each click generates in the formula bar.
+
+Overall, learning a new tool was much easier once we knew the pipeline in one of them. The steps stay the same, and only how each tool writes them changes. The differences that matter most are in the defaults, such as how missing values are handled, so we learned to check each result instead of assuming a translated line behaves the same way.
+
+## AI Disclosure
+
+### R
+
+- **Understanding the data:** We used Claude Code to explore what each table contains and how its columns are structured.
+- **Debugging:** Claude helped us find and fix errors in our original code.
+- **Learning:** We asked Claude to explain the code line by line so we understood what each step does, not just that it works.
+- **Refactoring:** We asked Claude whether some steps could be written more cleanly, and kept only the suggestions we could explain ourselves.
+
+### SQL
+
+- **Debugging:** We used Claude to debug our queries.
+- **Consistency:** We used Claude to check that the SQL queries follow the same logic as the R code, so both versions produce the same final table.
+
+### Pandas
+
+- **Reading the data:** We had originally separated the naming and importing into separate steps, but got a warning in the console. We asked ChatGPT where the error was and were told there was no error, but the code could be streamlined with `name = pd.read_csv()`.
+- **`bss`:** We asked ChatGPT to help match this code to the SQL we had already written. We were unsure how to match the formatting and avoid the errors we were getting. We learned that `.assign()` is needed to create new columns, and that `.dt.year` and `.dt.month` extract parts of a datetime variable.
+  - After ChatGPT explained how .assign() creates new columns and how .dt.year and .dt.monthextract dates, we checked the  month_id and prev_month_id values against our R and SQL versions. This helped confirm that we understood what the code was doing and that it produced the same results.
+
+### Excel Power Query
+
+- **Loading the files:** We used ChatGPT to learn how to load our CSV and TSV files into Excel.
+- **`Measure` column:** We needed to know how to do `case_when()` in Power Query. ChatGPT suggested **Add Column → Custom Column** with an `if ... else if ... else` formula, which we used for `Measure`.
+
+### How We Use AI to Learn
+
+We treat AI as a tutor rather than a code generator. We usually write a first attempt ourselves, then ask AI to explain an error, walk through a line we do not understand, or suggest a cleaner version. We only keep code we can explain. We also used Claude to improve the clarity of this report and to cross-check that the R, SQL, Pandas and Excel sections describe the same steps.
+
+Our main takeaways:
+
+- **AI answers need checking against the data.** A suggestion can run without errors and still be wrong, so we compared row counts and totals across all four tools instead of trusting any one answer.
+- **Asking why.** Having each line explained helped us see that the same idea (keyword matching, grouping, joins) carries over from R to SQL, Pandas and Power Query.
